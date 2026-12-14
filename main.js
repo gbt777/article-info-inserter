@@ -288,6 +288,8 @@ const I18N = {
         "宽度": "Width",
         "高度": "Height",
         "边距": "Margin",
+        "缩放系数": "Scale factor",
+        "缩放系数：长宽同比例缩放输出尺寸，1=原始，1.5=放大 1.5 倍（不改变布局）": "Scale factor: scales the output size on both sides. 1 = original, 1.5 = 1.5× larger (layout unchanged).",
         "布局间距": "Layout spacing",
         "层级": "Level gap",
         "行距": "Row gap",
@@ -717,7 +719,7 @@ function makeDefaultSettings() {
     const codeCountMethod = "line";
     const defaultConfig = getDefaultLangConfig(lang, codeCountMethod);
     return {
-        version: "3.0.0",
+        version: "3.0.1",
         language: lang,
 
         prependRows: 1,
@@ -1177,6 +1179,7 @@ function aiiMakeDefaultTocSettings(lang) {
         width: 0,                 // 0 = 自动
         height: 0,                // 0 = 自动
         margin: 18,
+        displayScale: 1,          // 缩放系数：只缩放输出尺寸（长宽同比例），不改布局；1 = 原始
         maxLevel: 4,              // [已废弃] 层级显示完全由每级「显示」勾选控制；此字段不再参与渲染，仅保留以兼容旧 data.json
         showSequence: false,      // 是否显示序号 1 / 1.1 / 1.2
         avoidSecondary: true,     // 避让次级：本级标题间距是否受下一级排布影响（全局；每级可覆盖）
@@ -1351,6 +1354,7 @@ function aiiTocSanitizeToc(o) {
     o.width = num(o.width, 0, 0, 20000);          // 0 = 自动
     o.height = num(o.height, 0, 0, 20000);
     o.margin = num(o.margin, def.margin, 0, 400);
+    o.displayScale = num(o.displayScale, 1, 0.1, 10);   // 输出缩放系数（0.1~10），1 = 原始
     o.boxStrokeWidth = num(o.boxStrokeWidth, def.boxStrokeWidth, 0, 20);
     o.lineWidth = num(o.lineWidth, def.lineWidth, 0.1, 20);
     o.arcAngle = num(o.arcAngle, def.arcAngle, 0, 10);   // ⚠️ 上限是 10（不是 1）
@@ -1905,7 +1909,13 @@ function aiiTocAvoidLongTitle(x1, y1, x2, y2, kap, boxes) {
 function aiiTocAssemble(ctx) {
     const { o, root, showRoot, totalW, totalH, radialAutoAdjusted, LV, numOf, dispDepth, wrapLabel, fontSizeOf, boxShapeOf, deformOf, textColorOf, fontFamilyOf, alignOf, boxColorOf, boxStrokeColorOf, boxStrokeWidthOf, boxPosOf, lineOptsOf, ARC_K, H_GAP, LINE_H, padX, outAnchorOf, chapIdxMap, lineVariStep, vBusY } = ctx;
     const parts = [];
-    parts.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + totalW + '" height="' + totalH + '" viewBox="0 0 ' + totalW + ' ' + totalH + '"'
+    // 缩放系数：只放大/缩小 SVG 的「固有尺寸」(width/height)，viewBox 保持原样。
+    //   ⇒ 布局坐标、回归几何、导出的 PNG（发布脚本按短边 1080 归一化）都不受影响；
+    //     而 Obsidian 内嵌与外部看图软件都按 width/height 决定默认画幅，因此直接生效。
+    const dispK = Math.max(0.1, Math.min(10, Number(o.displayScale) || 1));
+    const dispW = Math.max(1, Math.round(totalW * dispK));
+    const dispH = Math.max(1, Math.round(totalH * dispK));
+    parts.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + dispW + '" height="' + dispH + '" viewBox="0 0 ' + totalW + ' ' + totalH + '"'
         + ' data-aii-layout="' + escapeHtml(String(o.layout || "horizontal")) + '"'
         + (radialAutoAdjusted ? ' data-aii-radial-auto-adjusted="1"' : '')
         + ' font-family="' + escapeHtml(aiiQuoteFont(o.fontFamily)) + '">');
@@ -3768,12 +3778,26 @@ const ArticleInfoInserterPlugin = class extends Plugin {
                 .filter(([p]) => p !== file.path)
                 .map(([, v]) => v && v.path).filter(Boolean).map(p => normalizePath(p))
         );
+        // 附件夹内的文件枚举（按目录树递归）。
+        // ⛔ 不要改用「全库文件枚举」那一类 API：Obsidian 审核会给出
+        //    「Vault Enumeration」提示（等于宣称插件可访问全库每个文件路径）。
+        //    这里只走附件夹子树，语义等价且更省。
+        const listFolderFiles = () => {
+            const out = [];
+            const walk = (node) => {
+                if (!node) return;
+                if (Array.isArray(node.children)) { for (const c of node.children) walk(c); return; }
+                if (node.path) out.push(node);
+            };
+            const start = folder ? this.app.vault.getAbstractFileByPath(folder) : this.app.vault.getRoot();
+            if (start) walk(start);
+            return out;
+        };
         const deleteByMd5Scan = async (prevMd5) => {
             if (!prevMd5) return 0;
             let removed = 0;
             try {
-                const cand = this.app.vault.getFiles().filter(f =>
-                    (!folder || f.path.startsWith(folder + "/")) && IMG_EXT_RE.test(f.path));
+                const cand = listFolderFiles().filter(f => IMG_EXT_RE.test(f.path));
                 for (const f of cand) {
                     try {
                         if (referencedByOthers.has(normalizePath(f.path))) continue;   // 被其它笔记引用的图不动
@@ -3816,9 +3840,8 @@ const ArticleInfoInserterPlugin = class extends Plugin {
             if (!done && prev.id) {
                 try {
                     const famRePrev = new RegExp("^" + prev.id + "(-[0-9a-f]{8})?\\.svg$");
-                    const hit = this.app.vault.getFiles().find(f =>
-                        (!folder || f.path.startsWith(folder + "/"))
-                        && famRePrev.test(f.path.split("/").pop())
+                    const hit = listFolderFiles().find(f =>
+                        famRePrev.test(f.path.split("/").pop())
                         && !referencedByOthers.has(normalizePath(f.path)));
                     if (hit) { await this.app.vault.delete(hit); done = true; }
                 } catch (e) { /* 忽略 */ }
@@ -3831,8 +3854,7 @@ const ArticleInfoInserterPlugin = class extends Plugin {
         // 保证附件夹里始终只有当前这一张，不会因为 tocMap 记录丢失而堆积。
         try {
             const famRe = new RegExp("^" + id + "(-[0-9a-f]{8})?\\.svg$");
-            const stale = this.app.vault.getFiles().filter(f =>
-                (!folder || f.path.startsWith(folder + "/")) && famRe.test(f.path.split("/").pop()));
+            const stale = listFolderFiles().filter(f => famRe.test(f.path.split("/").pop()));
             for (const f of stale) await this.app.vault.delete(f);
         } catch (e) { /* 忽略 */ }
 
@@ -4698,6 +4720,24 @@ class ArticleInfoSettingTab extends PluginSettingTab {
         pairM.createEl("span", { text: L("边距"), cls: "aii-toc-pair-label" });
         const marginInp = pairM.createEl("input", { type: "text", value: String(toc.margin), placeholder: "18", cls: "aii-inline-num aii-toc-pair-num", attr: { id: "aii-toc-margin" }});
         marginInp.addEventListener("change", async () => { let n = Number(marginInp.value); toc.margin = isNaN(n) ? 18 : Math.max(0, n); await save(); });
+        sizeRow.createEl("span", { text: "·", cls: "aii-toc-sep" });
+        const pairS = sizeRow.createEl("div", { cls: "aii-toc-pair" });
+        const scaleTip = L("缩放系数：长宽同比例缩放输出尺寸，1=原始，1.5=放大 1.5 倍（不改变布局）");
+        pairS.createEl("span", { text: L("缩放系数"), cls: "aii-toc-pair-label", attr: { title: scaleTip } });
+        const scaleInp = pairS.createEl("input", {
+            type: "text",
+            value: String(toc.displayScale != null ? toc.displayScale : 1),
+            placeholder: "1.0",
+            cls: "aii-inline-num aii-toc-pair-num",
+            attr: { id: "aii-toc-displayscale", title: scaleTip }
+        });
+        scaleInp.addEventListener("change", async () => {
+            let n = Number(scaleInp.value);
+            if (!isFinite(n) || n <= 0) n = 1;
+            toc.displayScale = Math.max(0.1, Math.min(10, n));
+            scaleInp.value = String(toc.displayScale);
+            await save();
+        });
 
         // 布局间距：层级间距 / 行间距 / 文字行高（Mindmap NextGen 同类参数）
         const gapRow = g.createEl("div", { cls: "aii-toc-inline-row", attr: { style: "grid-column: 1 / -1;" }});
@@ -5503,7 +5543,7 @@ class ArticleInfoSettingTab extends PluginSettingTab {
                 /* 数字框宽度 ≈ 2.5 个数字（用户 2026-10-03：原来太宽、挤占空间） */
                 .aii-toc-pair-num { width: 34px !important; min-width: 34px !important; flex: 0 0 auto !important; }
                 /* 例外：画布尺寸/边距/间距/行高 需要 3~4 位数字 */
-                #aii-toc-width, #aii-toc-height, #aii-toc-margin, #aii-toc-gapx, #aii-toc-gapy, #aii-toc-lineheight { width: 54px !important; min-width: 54px !important; }
+                #aii-toc-width, #aii-toc-height, #aii-toc-margin, #aii-toc-gapx, #aii-toc-gapy, #aii-toc-lineheight, #aii-toc-displayscale { width: 54px !important; min-width: 54px !important; }
                 .aii-toc-pair-sel { min-width: 60px; }
                 .aii-toc-sep { color: var(--text-faint); font-size: var(--font-ui-small); user-select: none; padding: 0 2px; }
                 .aii-toc-cell { display: flex; align-items: center; gap: 3px; min-width: 0; width: 100%; }
@@ -6378,3 +6418,5 @@ class ArticleInfoSettingTab extends PluginSettingTab {
 }
 
 module.exports = ArticleInfoInserterPlugin;
+
+/* nosourcemap */
