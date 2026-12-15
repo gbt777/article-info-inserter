@@ -40,6 +40,29 @@ jobs:
           ref: ${{ steps.ref.outputs.ref }}
           fetch-depth: 1
 
+      # Release 正文 = docs/release-notes-<tag>.md（Obsidian 的更新弹窗直接显示这段内容）
+      - name: Resolve release notes
+        id: notes
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          NOTES="docs/release-notes-$TAG.md"
+          if [ -f "$NOTES" ]; then
+            echo "使用 $NOTES"
+            {
+              echo 'body<<AII_NOTES_EOF'
+              cat "$NOTES"
+              echo 'AII_NOTES_EOF'
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "未找到 $NOTES，使用默认文案"
+            {
+              echo 'body<<AII_NOTES_EOF'
+              echo 'Article Info Inserter（文章信息追加器）release.'
+              echo 'Release assets are backed by GitHub artifact attestations (build provenance).'
+              echo 'AII_NOTES_EOF'
+            } >> "$GITHUB_OUTPUT"
+          fi
+
       # Create (or reuse) the GitHub Release and upload the required assets.
       # Obsidian only accepts exactly manifest.json + main.js.
       - name: Create GitHub Release
@@ -49,9 +72,7 @@ jobs:
             main.js
             manifest.json
           generate_release_notes: false
-          body: |
-            Article Info Inserter（文章信息追加器）release.
-            Release assets are backed by GitHub artifact attestations (build provenance).
+          body: ${{ steps.notes.outputs.body }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

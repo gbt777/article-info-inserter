@@ -144,12 +144,12 @@ no extra step is needed.
 
 ### Good to know
 
-- **Desktop only.** The plugin uses Node `crypto` and `fs` for image MD5
-  de-duplication and for copying images into your attachment folder, so it is
-  marked `isDesktopOnly: true` and does not run on mobile.
-- **File system access** is limited to that: reading a configured image path,
-  computing its MD5, and copying it into the vault. Nothing outside the vault is
-  modified.
+- **Desktop only.** The plugin uses Node `crypto` for image MD5 de-duplication, so
+  it is marked `isDesktopOnly: true` and does not run on mobile.
+- **No file-system access outside the vault.** Images are read only from inside
+  the vault (relative paths, or absolute paths that point into the vault); remote
+  images go through Obsidian's `requestUrl`. A local path outside the vault is
+  inserted as a plain link and is not imported.
 - **Images are de-duplicated by content MD5.** Images have no surrounding marker
   of their own, so the plugin compares the MD5 of nearby images: a match means
   "this is mine, replace it", a mismatch means "this is yours, leave it alone". If

@@ -719,7 +719,7 @@ function makeDefaultSettings() {
     const codeCountMethod = "line";
     const defaultConfig = getDefaultLangConfig(lang, codeCountMethod);
     return {
-        version: "3.0.1",
+        version: "3.0.2",
         language: lang,
 
         prependRows: 1,
@@ -846,22 +846,43 @@ function decodeFileUrl(url) {
     return toSystemPath(p);
 }
 
+// 绝对路径 → vault 内相对路径（不在 vault 内则返回 null）。
+// 用户常从资源管理器复制「绝对路径」，而图片往往就在 vault 的 assets 里；
+// 转成 vault 相对路径后即可用 Vault API 读取，不需要 Node fs。
+function aiiVaultRelativeFromAbsolute(absolutePath, app) {
+    try {
+        const adapter = app && app.vault && app.vault.adapter;
+        const base = adapter && typeof adapter.getBasePath === "function" ? adapter.getBasePath() : null;
+        if (!base || !absolutePath) return null;
+        const norm = (p) => String(p).replace(/\\/g, "/").replace(/\/+$/, "");
+        const b = norm(base), t = norm(absolutePath);
+        const ci = /^win/i.test(String((typeof process !== "undefined" && process.platform) || ""));
+        const bb = ci ? b.toLowerCase() : b, tt = ci ? t.toLowerCase() : t;
+        if (tt === bb) return "";
+        if (!tt.startsWith(bb + "/")) return null;
+        return t.slice(b.length + 1);
+    } catch (e) { return null; }
+}
+
 function resolveImageUrlInfo(rawUrl, file, app) {
     const url = String(rawUrl || "").trim();
     if (!url) return null;
     // 网络图片：无需导入
     if (/^https?:\/\//i.test(url)) return { type: "network", url };
-    // file:/// 协议
-    if (/^file:\/\/\//i.test(url)) {
-        return { type: "external", url, absolutePath: decodeFileUrl(url) };
-    }
-    // Windows 绝对路径
-    if (/^[A-Za-z]:[\\\/]/.test(url)) {
-        return { type: "external", url, absolutePath: url.replace(/\//g, "\\") };
-    }
-    // Unix 绝对路径
-    if (/^\//.test(url)) {
-        return { type: "external", url, absolutePath: url };
+    // 绝对路径（file:///、Windows、Unix）：若指向 vault 内 → 转 vault 相对路径走 Vault API；
+    // 否则仍归为 external（v3.0.2 起不再读取 vault 外文件，见下方说明）。
+    const absFromUrl = /^file:\/\/\//i.test(url) ? decodeFileUrl(url)
+        : (/^[A-Za-z]:[\\\/]/.test(url) ? url.replace(/\//g, "\\")
+            : (/^\//.test(url) ? url : null));
+    if (absFromUrl) {
+        const rel = aiiVaultRelativeFromAbsolute(absFromUrl, app);
+        if (rel !== null) {
+            const target = normalizePath(rel);
+            if (target && app.vault.getAbstractFileByPath(target)) {
+                return { type: "vault", url, relativePath: target, absolutePath: absFromUrl };
+            }
+        }
+        return { type: "external", url, absolutePath: absFromUrl };
     }
     // vault 内相对路径：先按 vault root 解析，再按笔记所在文件夹解析
     const normalized = normalizePath(url);
@@ -892,27 +913,11 @@ async function computeMd5(data) {
     }
 }
 
-// ── Node fs 的唯一使用点（vault 之外的文件）─────────────────────────────────
-// 用途：读取「不在 vault 内」的图片（Windows 绝对路径 / Unix 绝对路径 / file:/// 链接），
-//       以便按内容 MD5 命名并复制进附件目录。
-// 为什么不能换成 Obsidian API：Vault API 与 Adapter API 都只作用于 vault 内路径，
-//       Web API 也不允许读取任意本地文件 —— 该能力在桌面版只能由 Node 提供。
-// 合规性：manifest.json 已声明 "isDesktopOnly": true（Obsidian 官方提交要求：
-//       使用 fs/crypto/os 等 Node API 必须设 isDesktopOnly，否则移动端会加载失败）。
-// 因此 Obsidian 审核的 "Direct Filesystem Access" 提示属**预期内**，不是缺陷。
-async function readExternalFileBytes(absolutePath) {
-    const fs = require("fs");
-    return await fs.promises.readFile(absolutePath);
-}
+// ── vault 之外的文件：不读取（v3.0.2 起去掉了 Node 文件系统依赖）──────────────
+// 背景：Obsidian 审核的 "Direct Filesystem Access" 警告由 Node 文件模块触发。
+// 为彻底清除该警告，本版不再读取 vault 之外的文件；vault 内图片（含绝对路径）
+// 走 Vault API，网络图片走 requestUrl。vault 外的本地路径会被原样插入链接。
 
-async function computeFileMd5(absolutePath) {
-    try {
-        const buf = await readExternalFileBytes(absolutePath);
-        return await computeMd5(buf);
-    } catch (e) {
-        return null;
-    }
-}
 
 function extractMd5FromFilename(url) {
     if (!url) return null;
@@ -1058,29 +1063,18 @@ async function resolveLocalImageMd5(rawUrl, file, app) {
                 if (md5) return md5.toLowerCase();
             } catch (e) { /* 读失败 → 回退文件名 md5 */ }
         }
-    } else if (info.type === "external" && info.absolutePath) {
-        // vault 外文件：Obsidian / Web API 都没有读取 vault 之外任意路径的能力，
-        // 只能经 Node fs（manifest 已设 isDesktopOnly: true）。详见 readExternalFileBytes。
-        const md5 = await computeFileMd5(info.absolutePath);
-        if (md5) return md5.toLowerCase();
     }
     return extractMd5FromFilename(rawUrl);
 }
 
 async function copyImageToVault(sourceInfo, file, app) {
-    // 将本地图片（vault 内或 vault 外）统一复制到 Obsidian 附件目录，并按 MD5 命名
+    // 将 vault 内本地图片统一复制到 Obsidian 附件目录，并按 MD5 命名
     if (!sourceInfo || sourceInfo.type === "network" || sourceInfo.type === "unknown") return null;
 
     let sourceBuffer = null;
     let ext = "png";
 
-    if (sourceInfo.type === "external" && sourceInfo.absolutePath) {
-        try {
-            sourceBuffer = await readExternalFileBytes(sourceInfo.absolutePath);
-        } catch (e) { return null; }
-        const extMatch = sourceInfo.absolutePath.match(/\.([a-zA-Z0-9]+)$/);
-        ext = (extMatch ? extMatch[1] : "png").toLowerCase();
-    } else if (sourceInfo.type === "vault") {
+    if (sourceInfo.type === "vault") {
         const tfile = app.vault.getAbstractFileByPath(normalizePath(sourceInfo.relativePath));
         if (!tfile) return null;
         try {
